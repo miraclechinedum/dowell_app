@@ -5,11 +5,16 @@ import 'dart:io';
 import '../../../../core/constants/app_colors.dart';
 import '../../../../core/widgets/app_card.dart';
 import '../../../../core/widgets/form_text_field.dart';
-import '../../../../core/providers/auth_provider.dart';
 import '../../../../core/services/employee_service.dart';
 
 class SubmitTaskScreen extends ConsumerStatefulWidget {
-  const SubmitTaskScreen({super.key});
+  const SubmitTaskScreen({super.key, this.employeeService, this.imagePicker});
+
+  /// Test seams; production uses a fresh service and the platform picker.
+  @visibleForTesting
+  final EmployeeService? employeeService;
+  @visibleForTesting
+  final ImagePicker? imagePicker;
 
   @override
   _SubmitTaskScreenState createState() => _SubmitTaskScreenState();
@@ -33,7 +38,7 @@ class _SubmitTaskScreenState extends ConsumerState<SubmitTaskScreen> {
   final TextEditingController _notesController = TextEditingController();
 
   List<XFile> _selectedImages = [];
-  final ImagePicker _picker = ImagePicker();
+  late final ImagePicker _picker = widget.imagePicker ?? ImagePicker();
 
   String _selectedType = 'customer_followup';
   String _selectedCategory = 'sales';
@@ -53,7 +58,51 @@ class _SubmitTaskScreenState extends ConsumerState<SubmitTaskScreen> {
   final List<String> _priorities = ['low', 'medium', 'high'];
 
   bool _isSubmitting = false;
-  final EmployeeService _employeeService = EmployeeService();
+  PendingTask? _pending;
+  // One service per screen: it holds the uploaded photo URLs for retries.
+  late final EmployeeService _employeeService =
+      widget.employeeService ?? EmployeeService();
+
+  final _titleFieldKey = GlobalKey();
+  final _descriptionFieldKey = GlobalKey();
+  final _amountFieldKey = GlobalKey();
+  final _customerNameFieldKey = GlobalKey();
+  final _customerEmailFieldKey = GlobalKey();
+  final _customerPhoneFieldKey = GlobalKey();
+
+  String? _validateTitle(String? value) {
+    if (value == null || value.isEmpty) return 'Please enter a task title';
+    if (value.length < 10) return 'Title should be at least 10 characters';
+    return null;
+  }
+
+  String? _validateDescription(String? value) {
+    if (value == null || value.isEmpty) return 'Please describe the task';
+    if (value.length < 20) {
+      return 'Description should be at least 20 characters';
+    }
+    return null;
+  }
+
+  String? _validateAmount(String? value) {
+    if (value != null && value.isNotEmpty) {
+      final amount = double.tryParse(value);
+      if (amount == null || amount < 0) return 'Please enter a valid amount';
+    }
+    return null;
+  }
+
+  String? _validateCustomerName(String? value) =>
+      value == null || value.isEmpty ? 'Please enter customer name' : null;
+
+  String? _validateCustomerEmail(String? value) {
+    if (value == null || value.isEmpty) return 'Please enter customer email';
+    if (!value.contains('@')) return 'Please enter a valid email';
+    return null;
+  }
+
+  String? _validateCustomerPhone(String? value) =>
+      value == null || value.isEmpty ? 'Please enter customer phone' : null;
 
   Future<void> _pickImages() async {
     try {
@@ -97,71 +146,350 @@ class _SubmitTaskScreenState extends ConsumerState<SubmitTaskScreen> {
   }
 
   Future<void> _submitTask() async {
-    if (_formKey.currentState!.validate()) {
-      if (_selectedImages.isEmpty) {
-        _showError('Please add at least one photo as evidence');
+    if (_isSubmitting) return;
+    if (!_formKey.currentState!.validate()) {
+      _showValidationFeedback();
+      return;
+    }
+    if (_selectedImages.isEmpty) {
+      _showError('Please add at least one photo as evidence');
+      return;
+    }
+
+    await _send(
+      () => _employeeService.submitTask(
+        title: _taskTitleController.text,
+        description: _taskDescriptionController.text,
+        customerName: _customerNameController.text,
+        customerEmail: _customerEmailController.text,
+        customerPhone: _customerPhoneController.text,
+        customerAddress: _customerAddressController.text.isNotEmpty
+            ? _customerAddressController.text
+            : null,
+        amount: double.tryParse(_amountController.text) ?? 0.0,
+        notes: _notesController.text.isNotEmpty ? _notesController.text : null,
+        imagePaths: _selectedImages.map((xfile) => xfile.path).toList(),
+        type: _selectedType,
+        category: _selectedCategory,
+        priority: _selectedPriority,
+      ),
+      closeOnSuccess: true,
+    );
+  }
+
+  /// Runs a submission or retry with one loading state and one error path.
+  Future<void> _send(
+    Future<String> Function() action, {
+    required bool closeOnSuccess,
+  }) async {
+    if (_isSubmitting) return;
+    setState(() => _isSubmitting = true);
+    final String taskId;
+    try {
+      taskId = await action();
+    } catch (error) {
+      if (!mounted) return;
+      // Stop the spinner before any dialog so the screen is never left
+      // looking busy behind it.
+      setState(() => _isSubmitting = false);
+      await _loadPending();
+      if (error is PendingTaskConflictException) {
+        await _showPendingConflictDialog(error.pending);
         return;
       }
+      if (error is TaskSubmissionException &&
+          error.stage == TaskSubmissionStage.inProgress) {
+        return;
+      }
+      final failure = error is TaskSubmissionException
+          ? error
+          : const TaskSubmissionException(
+              TaskSubmissionStage.submission,
+              'The task could not be submitted. Please try again.',
+            );
+      await _showSubmissionError(failure.stage, failure.userMessage);
+      return;
+    }
 
-      setState(() {
-        _isSubmitting = true;
-      });
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Task #$taskId submitted successfully!'),
+        backgroundColor: AppColors.success,
+        duration: const Duration(seconds: 3),
+      ),
+    );
+    if (!closeOnSuccess) {
+      // A retried pending task: keep any new details typed in the form.
+      setState(() => _isSubmitting = false);
+      await _loadPending();
+      return;
+    }
+    // The button stays disabled until the screen closes: the pending request
+    // is cleared, so another tap would create a second task.
+    await Future.delayed(const Duration(seconds: 2));
+    if (mounted) Navigator.pop(context);
+  }
 
-      try {
-        final user = ref.read(authProvider).user;
+  Future<void> _loadPending() async {
+    PendingTask? pending;
+    try {
+      pending = await _employeeService.readPendingTask();
+    } catch (_) {
+      // The banner is advisory; submitting re-reads storage and reports
+      // failures without sending anything.
+      pending = null;
+    }
+    if (mounted) setState(() => _pending = pending);
+  }
 
-        if (user == null) {
-          throw Exception('User not authenticated');
-        }
+  Future<void> _retryPending() =>
+      _send(_employeeService.retryPendingTask, closeOnSuccess: false);
 
-        // Parse amount
-        final amount = double.tryParse(_amountController.text) ?? 0.0;
-
-        // Submit task to Firestore
-        final taskId = await _employeeService.submitTask(
-          title: _taskTitleController.text,
-          description: _taskDescriptionController.text,
-          customerName: _customerNameController.text,
-          customerEmail: _customerEmailController.text,
-          customerPhone: _customerPhoneController.text,
-          customerAddress: _customerAddressController.text.isNotEmpty
-              ? _customerAddressController.text
-              : null,
-          amount: amount,
-          notes: _notesController.text.isNotEmpty
-              ? _notesController.text
-              : null,
-          imagePaths: _selectedImages.map((xfile) => xfile.path).toList(),
-          type: _selectedType,
-          category: _selectedCategory,
-          priority: _selectedPriority,
-        );
-
-        // Show success message
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Task #$taskId submitted successfully!'),
-            backgroundColor: AppColors.success,
-            duration: const Duration(seconds: 3),
+  /// Returns true only if the user confirmed and the pending record is gone.
+  Future<bool> _confirmAndDiscardPending(
+    PendingTask pending, {
+    required bool submitNewAfterwards,
+  }) async {
+    if (_isSubmitting) return false;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Discard Pending Task?'),
+        content: Text(
+          '${_pendingDescription(pending)}\n\n'
+          'Discarding stops this app from retrying it. If Dowell already '
+          'received it, it will not be removed.'
+          '${submitNewAfterwards ? '\n\nThe task in the form will then be submitted as a new task.' : ''}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Keep It'),
           ),
+          TextButton(
+            key: const Key('confirmDiscardPendingTaskButton'),
+            onPressed: () => Navigator.pop(context, true),
+            style: TextButton.styleFrom(foregroundColor: AppColors.error),
+            child: const Text('Discard'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return false;
+
+    setState(() => _isSubmitting = true);
+    var discarded = false;
+    try {
+      await _employeeService.discardPendingTask();
+      discarded = true;
+    } on TaskSubmissionException catch (error) {
+      if (mounted) setState(() => _isSubmitting = false);
+      await _showSubmissionError(error.stage, error.userMessage);
+    } finally {
+      if (mounted) setState(() => _isSubmitting = false);
+    }
+    await _loadPending();
+    return discarded;
+  }
+
+  Future<void> _showPendingConflictDialog(PendingTask pending) async {
+    final choice = await showDialog<_PendingTaskChoice>(
+      context: context,
+      builder: (context) => AlertDialog(
+        key: const Key('pendingTaskConflictDialog'),
+        title: const Text('Previous Task Still Pending'),
+        content: Text(
+          '${_pendingDescription(pending)}\n\n'
+          'The task in the form is different. Retry the original task, or '
+          'discard it and submit this one as a new task.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          if (pending.canRetry)
+            TextButton(
+              key: const Key('conflictRetryPendingTaskButton'),
+              onPressed: () => Navigator.pop(context, _PendingTaskChoice.retry),
+              child: const Text('Retry original task'),
+            ),
+          TextButton(
+            key: const Key('conflictDiscardPendingTaskButton'),
+            onPressed: () => Navigator.pop(context, _PendingTaskChoice.discard),
+            style: TextButton.styleFrom(foregroundColor: AppColors.error),
+            child: const Text('Discard pending task and submit this one'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    switch (choice) {
+      case _PendingTaskChoice.retry:
+        await _retryPending();
+      case _PendingTaskChoice.discard:
+        final discarded = await _confirmAndDiscardPending(
+          pending,
+          submitNewAfterwards: true,
         );
+        // The new request ID is created only now, after confirmation.
+        if (discarded && mounted) await _submitTask();
+      case null:
+        break;
+    }
+  }
 
-        // Clear form and navigate back after delay
-        await Future.delayed(const Duration(seconds: 2));
+  String _pendingDescription(PendingTask pending) {
+    final draft = pending.draft;
+    if (!pending.isReadable) {
+      return 'An earlier task was not confirmed as received, and its saved '
+          'details could not be read.';
+    }
+    if (draft == null) {
+      return 'An earlier task was not confirmed as received. Its details were '
+          'not saved on this device, so it cannot be retried.';
+    }
+    final photos = pending.imageUrls != null
+        ? ' Its photos are already uploaded.'
+        : '';
+    return 'Your task "${draft.title}" was not confirmed as received.$photos';
+  }
 
-        if (mounted) {
-          Navigator.pop(context);
-        }
-      } catch (e) {
-        _showError('Failed to submit task: $e');
-      } finally {
-        if (mounted) {
-          setState(() {
-            _isSubmitting = false;
-          });
-        }
+  Widget _buildPendingBanner(PendingTask pending) {
+    return Container(
+      key: const Key('pendingTaskBanner'),
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 16),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.amber.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.amber),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.schedule, color: Colors.amber),
+              SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  'Task Not Yet Confirmed',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.textDark,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            _pendingDescription(pending),
+            style: const TextStyle(color: AppColors.textNeutral),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 12,
+            runSpacing: 8,
+            children: [
+              if (pending.canRetry)
+                OutlinedButton(
+                  key: const Key('pendingTaskRetryButton'),
+                  onPressed: _isSubmitting ? null : _retryPending,
+                  child: const Text('Retry original task'),
+                ),
+              TextButton(
+                key: const Key('pendingTaskDiscardButton'),
+                onPressed: _isSubmitting
+                    ? null
+                    : () => _confirmAndDiscardPending(
+                        pending,
+                        submitNewAfterwards: false,
+                      ),
+                style: TextButton.styleFrom(foregroundColor: AppColors.error),
+                child: const Text('Discard pending task'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Validation errors appear on the fields, which may be scrolled out of
+  /// view above the submit button; say so and bring the first one into view.
+  void _showValidationFeedback() {
+    _showError('Please fix the highlighted fields before submitting.');
+    final checks = <(GlobalKey, String?)>[
+      (_titleFieldKey, _validateTitle(_taskTitleController.text)),
+      (
+        _descriptionFieldKey,
+        _validateDescription(_taskDescriptionController.text),
+      ),
+      (_amountFieldKey, _validateAmount(_amountController.text)),
+      (
+        _customerNameFieldKey,
+        _validateCustomerName(_customerNameController.text),
+      ),
+      (
+        _customerEmailFieldKey,
+        _validateCustomerEmail(_customerEmailController.text),
+      ),
+      (
+        _customerPhoneFieldKey,
+        _validateCustomerPhone(_customerPhoneController.text),
+      ),
+    ];
+    for (final (key, error) in checks) {
+      final fieldContext = key.currentContext;
+      if (error != null && fieldContext != null) {
+        Scrollable.ensureVisible(
+          fieldContext,
+          duration: const Duration(milliseconds: 300),
+          alignment: 0.1,
+        );
+        return;
       }
     }
+  }
+
+  Future<void> _showSubmissionError(
+    TaskSubmissionStage stage,
+    String message,
+  ) async {
+    if (!mounted) return;
+    final title = switch (stage) {
+      TaskSubmissionStage.evidenceUpload => 'Photo Upload Failed',
+      TaskSubmissionStage.pendingConflict => 'Previous Task Still Pending',
+      TaskSubmissionStage.session => 'Session Expired',
+      TaskSubmissionStage.pendingStorage ||
+      TaskSubmissionStage.inProgress ||
+      TaskSubmissionStage.submission => 'Task Not Submitted',
+    };
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        key: const Key('taskSubmissionErrorDialog'),
+        title: Row(
+          children: [
+            const Icon(Icons.error, color: AppColors.error),
+            const SizedBox(width: 12),
+            Expanded(child: Text(title)),
+          ],
+        ),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
   }
 
   String _getTaskTypeLabel(String type) {
@@ -194,6 +522,13 @@ class _SubmitTaskScreenState extends ConsumerState<SubmitTaskScreen> {
       default:
         return priority;
     }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    // Surfaces a task left unconfirmed by a failure or app restart.
+    _loadPending();
   }
 
   @override
@@ -269,6 +604,8 @@ class _SubmitTaskScreenState extends ConsumerState<SubmitTaskScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                if (_pending != null) _buildPendingBanner(_pending!),
+
                 // Task Details Section
                 const Text(
                   'Task Details',
@@ -322,38 +659,24 @@ class _SubmitTaskScreenState extends ConsumerState<SubmitTaskScreen> {
 
                       // Task Title
                       FormTextField(
+                        key: _titleFieldKey,
                         label: 'Task Title *',
                         hintText:
                             'e.g., Customer Follow-up - Johnson Residence',
                         controller: _taskTitleController,
                         enabled: !_isSubmitting,
-                        validator: (value) {
-                          if (value == null || value.isEmpty) {
-                            return 'Please enter a task title';
-                          }
-                          if (value.length < 10) {
-                            return 'Title should be at least 10 characters';
-                          }
-                          return null;
-                        },
+                        validator: _validateTitle,
                       ),
 
                       // Task Description
                       FormTextField(
+                        key: _descriptionFieldKey,
                         label: 'Task Description *',
                         hintText: 'Describe what you did…',
                         controller: _taskDescriptionController,
                         enabled: !_isSubmitting,
                         maxLines: 4,
-                        validator: (value) {
-                          if (value == null || value.isEmpty) {
-                            return 'Please describe the task';
-                          }
-                          if (value.length < 20) {
-                            return 'Description should be at least 20 characters';
-                          }
-                          return null;
-                        },
+                        validator: _validateDescription,
                       ),
 
                       // Category and Priority in Row
@@ -436,6 +759,7 @@ class _SubmitTaskScreenState extends ConsumerState<SubmitTaskScreen> {
 
                       // Amount
                       FormTextField(
+                        key: _amountFieldKey,
                         label: 'Estimated Bonus Amount',
                         hintText: '0.00',
                         controller: _amountController,
@@ -443,15 +767,7 @@ class _SubmitTaskScreenState extends ConsumerState<SubmitTaskScreen> {
                         keyboardType: const TextInputType.numberWithOptions(
                           decimal: true,
                         ),
-                        validator: (value) {
-                          if (value != null && value.isNotEmpty) {
-                            final amount = double.tryParse(value);
-                            if (amount == null || amount < 0) {
-                              return 'Please enter a valid amount';
-                            }
-                          }
-                          return null;
-                        },
+                        validator: _validateAmount,
                       ),
 
                       // Notes
@@ -483,48 +799,33 @@ class _SubmitTaskScreenState extends ConsumerState<SubmitTaskScreen> {
                   child: Column(
                     children: [
                       FormTextField(
+                        key: _customerNameFieldKey,
                         label: 'Customer Name *',
                         hintText: 'Full name',
                         controller: _customerNameController,
                         enabled: !_isSubmitting,
                         prefixIcon: const Icon(Icons.person),
-                        validator: (value) {
-                          if (value == null || value.isEmpty) {
-                            return 'Please enter customer name';
-                          }
-                          return null;
-                        },
+                        validator: _validateCustomerName,
                       ),
                       FormTextField(
+                        key: _customerEmailFieldKey,
                         label: 'Customer Email *',
                         hintText: 'customer@example.com',
                         controller: _customerEmailController,
                         enabled: !_isSubmitting,
                         prefixIcon: const Icon(Icons.email),
                         keyboardType: TextInputType.emailAddress,
-                        validator: (value) {
-                          if (value == null || value.isEmpty) {
-                            return 'Please enter customer email';
-                          }
-                          if (!value.contains('@')) {
-                            return 'Please enter a valid email';
-                          }
-                          return null;
-                        },
+                        validator: _validateCustomerEmail,
                       ),
                       FormTextField(
+                        key: _customerPhoneFieldKey,
                         label: 'Customer Phone *',
                         hintText: '(123) 456-7890',
                         controller: _customerPhoneController,
                         enabled: !_isSubmitting,
                         prefixIcon: const Icon(Icons.phone),
                         keyboardType: TextInputType.phone,
-                        validator: (value) {
-                          if (value == null || value.isEmpty) {
-                            return 'Please enter customer phone';
-                          }
-                          return null;
-                        },
+                        validator: _validateCustomerPhone,
                       ),
                       FormTextField(
                         label: 'Customer Address (Optional)',
@@ -799,6 +1100,7 @@ class _SubmitTaskScreenState extends ConsumerState<SubmitTaskScreen> {
                   width: double.infinity,
                   height: 56,
                   child: ElevatedButton(
+                    key: const Key('submitTaskButton'),
                     onPressed: _isSubmitting ? null : _submitTask,
                     style: ElevatedButton.styleFrom(
                       backgroundColor: AppColors.primary,
@@ -929,3 +1231,5 @@ class _SubmitTaskScreenState extends ConsumerState<SubmitTaskScreen> {
     );
   }
 }
+
+enum _PendingTaskChoice { retry, discard }

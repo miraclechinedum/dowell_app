@@ -5,6 +5,16 @@ import {getFirestore} from "firebase-admin/firestore";
 import {HttpsError} from "firebase-functions/v2/https";
 import {adjustUserBalanceForAdmin, reviewEmployeeTaskForAdmin} from "../src/admin-finance.js";
 import {submitEmployeeTaskForUser} from "../src/employee-tasks.js";
+import {EvidenceStore} from "../src/task-evidence.js";
+
+// Counter tests: every evidence object exists with token "t".
+const evidence: EvidenceStore = {
+  bucket: "demo-dowell.firebasestorage.app",
+  downloadTokens: async () => ["t"],
+};
+const evidenceUrl = (path: string) =>
+  `https://firebasestorage.googleapis.com/v0/b/${evidence.bucket}/o/` +
+  `${encodeURIComponent(path)}?alt=media&token=t`;
 
 // Runs against the Firestore emulator (demo-dowell); no production data.
 const app = initializeApp({projectId: "demo-dowell"}, "admin-finance-tests");
@@ -142,7 +152,8 @@ describe("task counters stay consistent across submission and review", () => {
   const task = (requestId: string) => ({
     requestId, title: "Inspection", description: "Inspect", customerName: "Customer",
     customerEmail: "c@example.test", customerPhone: "5551234567", customerAddress: "", notes: "",
-    imageUrls: ["https://storage.example/e.jpg"], imagePaths: [`task_evidence/emp-c/${requestId}/photo_0.jpg`],
+    imageUrls: [evidenceUrl(`task_evidence/emp-c/${requestId}/photo_0.jpg`)],
+    imagePaths: [`task_evidence/emp-c/${requestId}/photo_0.jpg`],
     amount: 0, type: "inspection", category: "service", priority: "medium",
   });
 
@@ -168,12 +179,12 @@ describe("task counters stay consistent across submission and review", () => {
     // Each request is sent twice at once (a duplicate tap / network retry). Under
     // contention an attempt may fail cleanly; it must never double count.
     const attempts = await Promise.allSettled(ids.flatMap((id) => [1, 2].map(() =>
-      submitEmployeeTaskForUser(db, employee, task(id)))));
+      submitEmployeeTaskForUser(db, employee, task(id), evidence))));
     assert.ok(attempts.some((attempt) => attempt.status === "fulfilled"));
     await assertCountersMatchRecords();
     // The app retries a failed submission with the same request ID.
     const taskIds: string[] = [];
-    for (const id of ids) taskIds.push((await submitEmployeeTaskForUser(db, employee, task(id))).taskId);
+    for (const id of ids) taskIds.push((await submitEmployeeTaskForUser(db, employee, task(id), evidence)).taskId);
     assert.deepEqual(await assertCountersMatchRecords(), {total: 3, pending: 3});
 
     const reviews = await Promise.allSettled([

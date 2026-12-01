@@ -2,6 +2,9 @@ import {createHash} from "node:crypto";
 import {FieldValue, Firestore} from "firebase-admin/firestore";
 import {HttpsError} from "firebase-functions/v2/https";
 import {ReferralAuth} from "./referrals.js";
+import {
+  EvidenceStore, validateEvidenceReferences, verifyEvidenceObjects,
+} from "./task-evidence.js";
 
 const FIELDS = new Set([
   "requestId", "title", "description", "customerName", "customerEmail",
@@ -101,21 +104,31 @@ function counter(value: unknown, field: string): number {
 }
 
 export async function submitEmployeeTaskForUser(
-  db: Firestore, auth: ReferralAuth | undefined, data: unknown,
+  db: Firestore, auth: ReferralAuth | undefined, data: unknown, evidence: EvidenceStore,
 ): Promise<{success: true; taskId: string}> {
   if (!auth) throw new HttpsError("unauthenticated", "Authentication is required.");
   if (auth.token.employee !== true || auth.token.admin === true) {
     throw new HttpsError("permission-denied", "Employee authorization is required.");
   }
   const input = validateEmployeeTask(data);
-  const evidencePrefix = `task_evidence/${auth.uid}/${input.requestId}/`;
-  if (input.imagePaths.some((path) => !path.startsWith(evidencePrefix))) {
-    throw new HttpsError("invalid-argument", "Evidence path is invalid.");
-  }
+  // Every URL must be a download URL for exactly its path, and every path
+  // the caller's own evidence for this request.
+  const evidenceRefs = validateEvidenceReferences(
+    input.imageUrls, input.imagePaths, auth.uid, input.requestId, evidence.bucket,
+  );
   const payloadHash = taskPayloadHash(input);
   const taskId = hash(`${auth.uid}:${input.requestId}`);
   const taskRef = db.collection("employee_tasks").doc(taskId);
   const userRef = db.collection("users").doc(auth.uid);
+
+  // A new task's photos must exist with the submitted tokens. Replays of an
+  // existing task skip this, so archived tasks (tokens revoked) stay
+  // idempotent; nothing is written on a replay.
+  let evidenceVerified = false;
+  if (!(await taskRef.get()).exists) {
+    await verifyEvidenceObjects(evidence, evidenceRefs);
+    evidenceVerified = true;
+  }
 
   return db.runTransaction(async (transaction) => {
     const [task, user] = await Promise.all([
@@ -127,6 +140,10 @@ export async function submitEmployeeTaskForUser(
         return {success: true, taskId};
       }
       throw new HttpsError("already-exists", "Request ID is bound to another task.");
+    }
+    if (!evidenceVerified) {
+      // Unreachable while tasks are never deleted; fail closed regardless.
+      throw new HttpsError("aborted", "Task state changed. Please retry.");
     }
     if (!user.exists || user.get("status") !== "active") {
       throw new HttpsError("failed-precondition", "Employee account is not active.");

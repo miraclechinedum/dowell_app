@@ -6,6 +6,7 @@ import {HttpsError, onCall} from "firebase-functions/v2/https";
 import {isAllowedRequestedRole, isAllowedRole} from "./role-policy.js";
 import {submitReferralForUser} from "./referrals.js";
 import {submitEmployeeTaskForUser} from "./employee-tasks.js";
+import {firebaseEvidenceStore} from "./task-evidence.js";
 import {deleteAccountDataForUser, revokeEvidenceTokens} from "./account-deletion.js";
 import {adjustUserBalanceForAdmin, reviewEmployeeTaskForAdmin} from "./admin-finance.js";
 import {canonicalRoleClaims, CanonicalRole} from "./role-claims.js";
@@ -24,7 +25,9 @@ export const submitReferral = onCall(async (request) => {
 
 export const submitEmployeeTask = onCall(async (request) => {
   // Do not log task input: it includes customer PII.
-  return submitEmployeeTaskForUser(getFirestore(), request.auth, request.data);
+  return submitEmployeeTaskForUser(
+    getFirestore(), request.auth, request.data, firebaseEvidenceStore(getStorage()),
+  );
 });
 
 export const deleteMyAccountData = onCall(async (request) => {
